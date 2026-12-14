@@ -1,0 +1,20 @@
+# 回收/状态
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+node_modules/
+*.log
+
+# 运行时缓存/凭据（插件在 ~/.hermes 下运行时生成，不进仓库）
+portal-token.json
+cookies.txt
+*cookies*.txt
+
+# CLI 输出与本地实验产物
+storyboard*.png
+manifest*.json
+out-packed/
+bench/
+.workbuddy/

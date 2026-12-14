@@ -1,0 +1,24 @@
+name: video-storyboard
+label: Video Storyboard
+version: 0.3.0
+description: >
+  Video frames into packed storyboard sheets plus a citable timestamp
+  manifest, by wrapping the standalone dsh-video-storyboard CLI (Node).
+  Also accepts a directory of frames (screenshots, camera, phone grabs),
+  and captures the live screen on Linux (GNOME/KDE portal or
+  gnome-screenshot), macOS (screencapture) and Windows (PowerShell + .NET).
+  Includes the full upstream tool set: probe, help, locate, zoom, index,
+  danmaku, subtitles.
+author: qk
+provides_tools:
+  - video_storyboard
+  - screen_storyboard
+  - video_storyboard_doctor
+  - video_probe
+  - video_help
+  - video_locate
+  - video_zoom
+  - video_index
+  - video_danmaku
+  - video_subtitles
+provides_hooks: []

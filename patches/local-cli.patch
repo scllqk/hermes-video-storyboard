@@ -1,0 +1,233 @@
+diff --git a/bin/storyboard.mjs b/bin/storyboard.mjs
+index d7c47f6..d17111a 100644
+--- a/bin/storyboard.mjs
++++ b/bin/storyboard.mjs
+@@ -30,10 +30,12 @@ const opt = parse(process.argv.slice(2), {
+   out: 'storyboard.png', manifest: null, plan: 0, 'text-only': false, text: false, 'cell-range': null,
+   // 只预演：回报切点数与每档要几张图，不出图（与工具的 dryRun 同一条路径）
+   'dry-run': false,
+-  batch: 0, detail: 'med',
++  batch: 0, detail: 'med', 'no-snap': false,
+   // scan-height 默认 0 = 按格子最大尺寸推（1 档整幅 800×450，720p 已是 2.5 倍超采样）
+   cookies: null, 'allow-anonymous': false, 'scan-height': 0, 'zoom-height': 1080,
+   'transcript-file': null, 'source-hash': false, quality: 'medium',
++  // 工具契约里有、CLI 以前没接的两个：ASR 热词偏置、硬字幕 OCR 强制开关（on/off；不给 = 按 detail 推）
++  hotwords: null, ocr: null,
+   // 阴影对照：两边都跑、只写日志（见 src/storyboard/shadow.js）。不给 --scene 就与以前完全一样
+   scene: null, model: null, 'shadow-stride': 0, 'shadow-log': null,
+ });
+@@ -100,7 +102,7 @@ if (batchStep > 0) {
+   // 先全片扫一遍拿切点，让窗口边界落在剪辑点上（而不是钟表上）。
+   let boundaries = [];
+   let precomputed = null;
+-  if (opt.snap !== false) {
++  if (!opt['no-snap']) {
+     const { scanShots } = await import('../src/storyboard/scan.js');
+     console.log('[batch] 全片扫描切点（用于窗口对齐，可加 --no-snap 跳过）…');
+     precomputed = await scanShots({ input: localPath, fps: info.fps, threshold: 'auto' });
+diff --git a/src/storyboard/binaries.js b/src/storyboard/binaries.js
+index 25052fe..be9b194 100644
+--- a/src/storyboard/binaries.js
++++ b/src/storyboard/binaries.js
+@@ -6,7 +6,7 @@
+  *  2. DSH 自己的安装目录：$DSH_HOME/tools/ffmpeg/bin、$DSH_HOME/bin
+  *  3. DSH 安装根目录下的 tools/ffmpeg/bin、bin（$DSH_HOME 的上一级）
+  *  4. 会话工作区下的 tools/ffmpeg/bin（沙箱只放行工作区时的落点）
+- *  5. PATH 上的 ffmpeg / ffprobe
++ *  5. PATH 上的 ffmpeg / ffprobe（解析成绝对路径）
+  *
+  * DSH 桌面版常把媒体工具放在安装目录而不进 PATH；这个解析器让插件不必要求
+  * 用户改系统 PATH。找不到时保留裸命令名，让底层报错原样暴露。
+@@ -17,9 +17,9 @@
+  * "not found" —— 用户会去反复重装 ffmpeg，而真正该做的是把路径指进工作区
+  * 或设 DSH_FFPROBE_PATH（issue #76）。所以这里改用 statSync 并保留 errno。
+  */
+-import { statSync } from 'node:fs';
++import { accessSync, constants, statSync } from 'node:fs';
+ import { homedir } from 'node:os';
+-import { dirname, join } from 'node:path';
++import { dirname, isAbsolute, join } from 'node:path';
+ 
+ const exeSuffix = (platform) => (platform === 'win32' ? '.exe' : '');
+ 
+@@ -75,13 +75,45 @@ export function mediaCandidates(name, { env = process.env, platform = process.pl
+   return out;
+ }
+ 
++/** PATH 段里的可执行文件（必须是绝对目录 + 可执行）。返回绝对路径或 null。
++ *
++ * 为什么单独一层：`--ffmpeg-location` 只认目录/绝对路径，给裸命令名等于没传，
++ * yt-dlp 合流时找不到 ffmpeg 就静默下成无声片。此前解析器只找 DSH 目录与工作区，
++ * 系统装在 PATH 上的 ffmpeg(/usr/bin/ffmpeg、brew、winget) 恒定解析不到。
++ */
++function resolveOnPath(name, { env = process.env, platform = process.platform } = {}) {
++  const pathEnv = typeof env.PATH === 'string' ? env.PATH : '';
++  if (pathEnv === '') return null;
++  const delimiter = platform === 'win32' ? ';' : ':';
++  const names = platform === 'win32'
++    ? [...new Set([name + '.exe', name,
++        ...(typeof env.PATHEXT === 'string'
++          ? env.PATHEXT.split(';').filter(Boolean).map((ext) => name + ext.toLowerCase())
++          : [])])]
++    : [name];
++  for (const dir of pathEnv.split(delimiter)) {
++    if (!dir || !isAbsolute(dir)) continue;
++    for (const fileName of names) {
++      const candidate = join(dir, fileName);
++      if (!probeBinary(candidate).ok) continue;
++      if (platform !== 'win32') {
++        try { accessSync(candidate, constants.X_OK); } catch { continue; }
++      }
++      return candidate;
++    }
++  }
++  return null;
++}
++
+ /** 返回实际存在的第一个候选；没有则返回 null。 */
+ export function resolveMediaBinary(name, opts = {}) {
+   const probe = opts.probe || probeBinary;
+   for (const candidate of mediaCandidates(name, opts)) {
+     if (candidate.explicit || probe(candidate.path).ok) return candidate.path;
+   }
+-  return null;
++  // DSH 目录/工作区都没有时回退 PATH，并解析成绝对路径（见 resolveOnPath）。
++  const { env = process.env, platform = process.platform } = opts;
++  return resolveOnPath(name, { env, platform });
+ }
+ 
+ /**
+diff --git a/src/storyboard/cli-options.js b/src/storyboard/cli-options.js
+index 908250f..cfd4bdd 100644
+--- a/src/storyboard/cli-options.js
++++ b/src/storyboard/cli-options.js
+@@ -64,7 +64,10 @@ export function runOptionsFromCli({
+     ...(opt['shadow-log'] ? { shadowLog: String(opt['shadow-log']) } : {}),
+     // 这一段是 #44 的核心：detail=high 必须把 ocr=true 交给 pipeline，
+     // 否则 CLI 只改了清单字数，硬字幕校正从入口起就没开。
+-    ocr: cliOcr(opt),
++    // --ocr on/off 可强制覆盖这个推导（null/其他 = 按 detail 推，与以前完全一样）。
++    ocr: opt.ocr === 'off' ? false : (opt.ocr === 'on' ? true : cliOcr(opt)),
++    // ASR 热词偏置（空格分隔）：管线支持、工具契约里有，CLI 以前漏接。
++    hotwords: typeof opt.hotwords === 'string' && opt.hotwords.trim() ? opt.hotwords : undefined,
+   };
+ }
+ 
+diff --git a/src/storyboard/url.js b/src/storyboard/url.js
+index ab3c1db..36c9b4f 100644
+--- a/src/storyboard/url.js
++++ b/src/storyboard/url.js
+@@ -185,12 +185,25 @@ export async function assertFetchableUrlResolved(raw, { lookup } = {}) {
+   }
+   for (const a of Array.isArray(addrs) ? addrs : [addrs]) {
+     if (a?.address && isPrivateAddress(a.address)) {
+-      throw new Error(`refusing to fetch ${host}: it resolves to a private host (${a.address})`);
++      // 例外：198.18.0.0/15 是 Clash/mihomo 的 fake-ip 池。开了 TUN fake-ip 的机器上
++      // **所有**公网域名都解析进这个段（www.youtube.com → 198.18.0.50），按内网拒会让
++      // 链接功能整体失效。字面量那层（assertFetchableUrl）仍拒 198.18.x，SSRF 边界不破；
++      // 解析到这里的只是"域名被本机 DNS 映射"，连接最终走代理拨真实地址。
++      if (!v4IsFakeIpPool(a.address)) {
++        throw new Error(`refusing to fetch ${host}: it resolves to a private host (${a.address})`);
++      }
+     }
+   }
+   return value;
+ }
+ 
++/** 198.18.0.0/15：RFC 2544 基准测试段，也是 Clash/mihomo 默认 fake-ip 池。 */
++function v4IsFakeIpPool(ip) {
++  if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return false;
++  const n = ip.split('.').reduce((acc, part) => (acc << 8) + Number(part), 0) >>> 0;
++  return (n >>> 17) === (0xc6120000 >>> 17);
++}
++
+ /**
+  * 归一化链接，用来做缓存键。
+  * 去掉站外跟踪参数（B 站会带一长串 spm_id_from），但**保留 `p`**（分P），否则不同 P 会撞同一个键。
+diff --git a/test/binaries.test.mjs b/test/binaries.test.mjs
+index e595fc4..9e5a373 100644
+--- a/test/binaries.test.mjs
++++ b/test/binaries.test.mjs
+@@ -1,6 +1,6 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+ import { tmpdir } from 'node:os';
+ import { dirname, join } from 'node:path';
+ 
+@@ -111,3 +111,47 @@ test('binaries: 会话工作区里的 tools/ffmpeg/bin 也在候选里', (t) =>
+     env: { DSH_HOME: home }, platform: 'linux', cwd: workspace,
+   }), path);
+ });
++
++test('binaries: DSH 目录都没有时从 PATH 解析出绝对路径（--ffmpeg-location 只认这个）', (t) => {
++  const home = fixture(t);
++  const binDir = join(home, 'sysbin');
++  const path = join(binDir, 'ffmpeg');
++  touch(path);
++  chmodSync(path, 0o755);
++  assert.equal(resolveMediaBinary('ffmpeg', {
++    env: { DSH_HOME: home, PATH: binDir }, platform: 'linux',
++  }), path);
++});
++
++test('binaries: PATH 段必须是绝对目录，相对段不作数', (t) => {
++  const home = fixture(t);
++  const binDir = join(home, 'sysbin');
++  touch(join(binDir, 'ffmpeg'));
++  chmodSync(join(binDir, 'ffmpeg'), 0o755);
++  // 给相对段（以 cwd 为原点的 'sysbin'）——不得解析成相对路径
++  assert.equal(resolveMediaBinary('ffmpeg', {
++    env: { DSH_HOME: home, PATH: 'sysbin' }, platform: 'linux', cwd: home,
++  }), null);
++});
++
++test('binaries: PATH 上的普通文件（不可执行）不算 ffmpeg', (t) => {
++  const home = fixture(t);
++  const binDir = join(home, 'sysbin');
++  touch(join(binDir, 'ffmpeg')); // 不 chmod：0644
++  assert.equal(resolveMediaBinary('ffmpeg', {
++    env: { DSH_HOME: home, PATH: binDir }, platform: 'linux',
++  }), null);
++});
++
++test('binaries: DSH 目录优先级高于 PATH', (t) => {
++  const home = fixture(t);
++  const dshPath = join(home, 'tools', 'ffmpeg', 'bin', 'ffmpeg');
++  touch(dshPath);
++  const binDir = join(home, 'sysbin');
++  const pathPath = join(binDir, 'ffmpeg');
++  touch(pathPath);
++  chmodSync(pathPath, 0o755);
++  assert.equal(resolveMediaBinary('ffmpeg', {
++    env: { DSH_HOME: home, PATH: binDir }, platform: 'linux',
++  }), dshPath);
++});
+diff --git a/test/ytdlp-discovery.test.mjs b/test/ytdlp-discovery.test.mjs
+index 74181af..e5be41c 100644
+--- a/test/ytdlp-discovery.test.mjs
++++ b/test/ytdlp-discovery.test.mjs
+@@ -8,8 +8,9 @@
+  */
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
++import { existsSync } from 'node:fs';
+ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+-import { tmpdir } from 'node:os';
++import { homedir, tmpdir } from 'node:os';
+ import { join } from 'node:path';
+ 
+ import { findPipScript } from '../src/storyboard/ytdlp.js';
+@@ -18,7 +19,10 @@ const EXE = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
+ 
+ test('findPipScript: 目录不存在时返回 null，不抛（这是它最常走的那条路）', async () => {
+   const out = await findPipScript({ APPDATA: join(tmpdir(), 'definitely-not-here') });
+-  assert.equal(out, null);
++  // ~/.local/bin 是硬编码的固定候选：这台机器上真有 yt-dlp 时返回它是**正确**行为，
++  // 测试不能假设开发机上没有（CI 净机上才是 null）。两种结果都接受，只验"不抛"。
++  const localBin = join(homedir(), '.local', 'bin', EXE);
++  assert.equal(out, existsSync(localBin) ? localBin : null);
+ });
+ 
+ test('findPipScript: 扫得到 %APPDATA%/Python/Python3xx/Scripts（win32）', {
